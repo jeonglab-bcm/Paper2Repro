@@ -380,7 +380,7 @@ body.deck .deckbar { display: grid; grid-template-columns: 40px minmax(0, 1fr) a
 .deckbar .dpage { font-size: 12px; padding: 0 6px 0 2px; white-space: nowrap; }
 .deckbar .dprog { position: absolute; left: 0; right: 0; bottom: -1px; height: 3px; background: var(--soft); }
 .deckbar .dprog i { display: block; height: 100%; width: 0; background: var(--ours); transition: width .2s; }
-body.deck .station, body.deck .nblock, body.deck .outside { display: none; }
+body.deck .station, body.deck .nblock, body.deck .outside, body.deck .cblock { display: none; }
 body.deck .current { display: flex; flex-direction: column; position: fixed; top: 56px; left: 0; right: 0; bottom: 0; z-index: 15; margin: 0; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); border: 0; border-radius: 0; background: var(--surface); overflow: hidden; }
 body.deck .current > .shead, body.deck .current > h4, body.deck .current > .ghead { display: none; }
 body.deck .current > .views, body.deck .current > .irow, body.deck .current > .ofiles { flex: 1 1 auto; min-height: 0; overflow: auto; border: 0; padding: 0; }
@@ -542,3 +542,32 @@ body.deck .viewer .hist, body.deck .viewer .versions { flex: none; }
 @media (max-width: 700px) { .send .where { display: none; } }
 /* a narrow bar: the count takes two lines where it has to, so the buttons stay on the screen */
 @media (max-width: 520px) { .bar .progress { flex: 1 1 0; min-width: 0; white-space: normal; line-height: 1.25; } .bar .grow { display: none; } }
+
+/* #131: what needs you, the reason of a verdict of your own, and the paper's claims */
+.triage { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; background: var(--surface); }
+.triage p { margin: 0; font-size: 14px; }
+.triage p + p { margin-top: 8px; }
+.triage .tlist { display: flex; flex-wrap: wrap; gap: 6px; }
+.triage-why { margin: 0 0 6px; font-size: 13px; color: var(--accent); }
+.triage-why::before { content: "Needs you · "; font-weight: 600; }
+.claims-on { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.decide .why { display: flex; flex: 1 1 100%; flex-wrap: wrap; gap: 8px; align-items: center; }
+.decide .why .kinds { display: flex; flex-wrap: wrap; gap: 6px; }
+.decide .why button { min-height: 32px; padding: 0 10px; font-size: 13px; font-weight: 500; }
+.decide .follows { min-height: 32px; max-width: 100%; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 13px; }
+.dbox[data-unfinished="true"] { border-left-color: var(--accent); border-left-style: dashed; }
+.dbox[data-unfinished="true"] .state { color: var(--accent); }
+.mchip .pen.need { color: var(--accent); font-weight: 600; opacity: 1; }
+details.matched { margin: 12px 0; padding: 10px 14px; border: 1px dashed var(--line); border-radius: 10px; }
+details.matched > summary { font-size: 14px; color: var(--ink); font-weight: 600; }
+details.matched[open] > summary { margin-bottom: 10px; }
+.claims-list { list-style: none; margin: 0 0 4px; padding: 0; display: grid; gap: 10px; }
+.claim { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; align-items: baseline; padding-bottom: 10px; border-bottom: 1px solid var(--soft); font-size: 14px; }
+.claim > .chip { grid-row: span 4; }
+.claim .cwhere, .claim .ctest, .claim .crest { grid-column: 2; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.claim .missing { color: var(--accent); }
+.chip.r-holds { background: var(--ours-soft); color: var(--ours); }
+.chip.r-partly { background: var(--soft); color: var(--ink); }
+.chip.r-fails { background: var(--ink); color: var(--bg); }
+.cblock { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+body.deck .cblock.current > .claims-list { flex: 1 1 auto; min-height: 0; overflow: auto; }

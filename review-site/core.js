@@ -262,7 +262,7 @@ const listed = (results) => (results.items || []).filter((it) => it && typeof it
  * reviewer's own (Agrees, Partly, Differs), or OK / Not OK where there is no result to judge.
  */
 export function unitOf(paperId, id, title, items) {
-  const judged = items.filter((it) => it.verdict !== "not_attempted" && it.kind !== "code_check");
+  const judged = items.filter(isJudged);
   const ask = judged.length ? "verdict" : "ok";
   const kinds = [...new Set(judged.map((it) => sameAs(it.verdict)))];
   const given = ask !== "verdict" ? "" : kinds.length === 1 ? kinds[0] : "mixed";
@@ -273,7 +273,123 @@ export function unitOf(paperId, id, title, items) {
       : VERDICTS.filter((v) => all.includes(v)).map((v) => `${all.filter((x) => x === v).length} ${VERDICT_LABEL[v].toLowerCase()}`).join(", ");
   }
   const sign = items.map((it) => [it.id, it.verdict, squash((it.cause || {}).summary), (it.cause || {}).status ?? ""].join("|"));
-  return { key: cardKey(paperId, "unit", id, ...sign), title, ask, given, givenText, items };
+  return { key: cardKey(paperId, "unit", id, ...sign), title, ask, given, givenText, items, paper: String(paperId) };
+}
+const isJudged = (it) => it.verdict !== "not_attempted" && it.kind !== "code_check";
+/** What the numbers gave for an item, before any reviewer: check_results.py's review.computed. */
+const computedOf = (it) => (it.review && typeof it.review === "object" && it.review.computed ? it.review.computed : it.verdict);
+
+// ------------------------------------------------------- the paper's claims
+
+/** The claims of results.json (check_results.py 0.7.0): {list, byItem}, byItem: item id → the claims that rest on it. */
+export function claimsOf(results) {
+  const list = (Array.isArray(results && results.claims) ? results.claims : []).filter((c) => c && typeof c === "object" && c.id !== undefined && c.id !== null);
+  const byItem = new Map();
+  for (const c of list) for (const id of Array.isArray(c.items) ? c.items : []) byItem.set(String(id), [...(byItem.get(String(id)) || []), c]);
+  return { list, byItem };
+}
+
+// ---------------------------------------- what a person decides, and what matches
+
+/**
+ * Why the checker itself is not sure of an item, so a person decides whatever a prediction says:
+ * an inconclusive verdict, or check_results.py's open-cause guard (the item's claims all hold but
+ * the cause of its gap is open, so the numbers were not raised to agrees).
+ */
+function doubtsOf(item, claims) {
+  const out = [];
+  if (!VERDICTS.includes(item.verdict)) out.push("The checker gives no known verdict.");
+  if (item.verdict === "inconclusive") out.push("The checker cannot tell (inconclusive).");
+  if (["partly", "inconclusive", "differs"].includes(computedOf(item)) && !item.review && claims.length && claims.every((c) => c.result === "holds") && (item.cause || {}).status === "open") {
+    out.push("Its claims hold, but the cause of the gap is open: a person decides.");
+  }
+  return out;
+}
+const lower = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+/**
+ * Whether a figure or table can be approved in bulk ("match") or needs a person ("person"), and
+ * why: {route, why}. It matches only where a trusted prediction of the reviewer's verdict gives,
+ * for each of its results, the checker's verdict (exact and agrees are the same to a reviewer), the
+ * prediction flags nothing, and the checker itself is not in doubt.
+ * predictions: null when there is no trusted source (then everything is for a person), or a Map of
+ * item id → {verdict, flag, flagReason}. The page reads no prediction from the pull request itself.
+ */
+export function triageOf(unit, predictions, claimsByItem = new Map()) {
+  const why = [];
+  const items = unit.items || [];
+  if (unit.ask !== "verdict") return { route: "person", why: predictions && items.length ? ["Nothing was compared, so there is nothing to match."] : [] };
+  for (const it of items) {
+    const mine = [];
+    const p = predictions ? predictions.get(String(it.id)) : null;
+    if (predictions) {
+      if (!p) mine.push("The AI made no prediction for it.");
+      else if (p.flag) mine.push(`The AI flagged it: ${squash(p.flagReason) || "no reason given"}`);
+      else if (!p.verdict) mine.push("The AI gave no verdict for it.");
+      else if (sameAs(p.verdict) !== sameAs(it.verdict)) mine.push(`The AI expects ${VERDICT_LABEL[p.verdict] || p.verdict}; the checker says ${VERDICT_LABEL[it.verdict] || it.verdict}.`);
+    }
+    mine.push(...doubtsOf(it, claimsByItem.get(String(it.id)) || []));
+    const who = items.length > 1 ? `${shortLabel(it)}: ` : "";
+    why.push(...mine.map((m) => (who ? who + lower(m) : m)));
+  }
+  return { route: predictions && items.length && !why.length ? "match" : "person", why };
+}
+
+// ------------------------------------------------------------- the reasons
+
+/** The kinds of reason check_results.py 0.7.0 takes in review.reason, with their names on the page. */
+export const REASON_KINDS = ["noise", "paper_error", "follows", "data_release", "judgment"];
+export const REASON_LABEL = { noise: "Method noise", paper_error: "Paper error", follows: "Follows another result", data_release: "Data release", judgment: "Judgment" };
+// a reason that says nothing, as check_results.py refuses it: what the page wrote when the reviewer only clicked
+const EMPTY_REASON = /without comment|per review comment|^.{0,60}?\b(exact|agrees|partly|inconclusive|differs|not.attempted)\W*(→|->|to)\W*(agrees|partly|differs)\W*$/i;
+/**
+ * What a decision still lacks, or "": a verdict of the reviewer's own needs a reason {kind, text}
+ * (and the result it follows, for kind follows); Not OK needs the text. Accepting needs none.
+ */
+export function reasonProblem(unit, s) {
+  if (standOf(unit, s.v) !== "change") return ""; // "unknown": kept by an older version, not known to be a change
+  const text = squash(s.note);
+  if (s.v === "no") return text ? "" : "Write what is not OK.";
+  if (!REASON_KINDS.includes(s.kind)) return "Pick why: method noise, paper error, follows another result, data release or judgment.";
+  if (!text) return "Write the reason for the author.";
+  if (EMPTY_REASON.test(text)) return "Say why in your own words: “Partly → Agrees” or “without comment” is not a reason.";
+  if (s.kind === "follows" && !s.item) return "Pick the result it follows.";
+  return "";
+}
+/** How a decision stands: "" (nothing said), "same", "change", "unfinished" (a change without its reason) or "unknown". */
+export function decisionOf(unit, s) {
+  const how = standOf(unit, s.v);
+  return how === "change" && reasonProblem(unit, s) ? "unfinished" : how;
+}
+
+/**
+ * What the review writes back to results.json: one review block for each result of a figure or table
+ * whose verdict the reviewer changed, named by its id in results.json. verdict is the reviewer's,
+ * computed what the numbers gave (check_results.py's review.computed), reason {kind, text} (and item,
+ * for kind follows). by and url are the GitHub review's own. A decision without its reason gives none.
+ */
+export function reviewBlocks(units, said) {
+  const out = [];
+  for (const u of units) {
+    const s = said(u.key);
+    if (u.ask !== "verdict" || decisionOf(u, s) !== "change" || !["agrees", "partly", "differs"].includes(s.v)) continue;
+    const reason = { kind: s.kind, text: squash(s.note), ...(s.kind === "follows" ? { item: String(s.item) } : {}) };
+    for (const it of u.items || []) {
+      if (it.verdict === "not_attempted" || it.kind === "code_check" || sameAs(it.verdict) === s.v) continue;
+      out.push({ paper: u.paper || "", item: String(it.id), verdict: s.v, computed: it.computed || it.verdict, reason: { ...reason } });
+    }
+  }
+  return out;
+}
+export const DECISIONS_SCHEMA = "paper2repro/review-decisions/v1";
+/**
+ * The review blocks as a part of the review's text: JSON in a fence that no reason can close.
+ * at: {repo, pull, sha}, the pull request (or null for a branch) and the commit that was read.
+ */
+export function reviewBlocksText(blocks, at = {}) {
+  if (!blocks.length) return "";
+  const json = JSON.stringify({ schema: DECISIONS_SCHEMA, repo: at.repo || "", pull: at.pull || null, sha: at.sha || "", reviews: blocks }, null, 1);
+  const fence = "`".repeat(Math.max(3, ...[...json.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+  return `**Review blocks for results.json** (by and url: this review)\n\n${fence}json\n${json}\n${fence}`;
 }
 
 // --------------------------------------------------------- the reviewer's side
@@ -304,7 +420,7 @@ export function standOf(unit, v) {
 export function reviewEvent(units, said) {
   let open = 0;
   for (const u of units) {
-    const how = standOf(u, said(u.key).v);
+    const how = decisionOf(u, said(u.key));
     if (how === "change") return "REQUEST_CHANGES";
     if (how !== "same") open++;
   }
@@ -327,7 +443,10 @@ export function askedText(names, me = "") {
 }
 
 /** What the browser keeps of a unit, to say later where its pull request stands. */
-export const slimUnit = (u) => ({ key: u.key, title: u.title, ask: u.ask, given: u.given, givenText: u.givenText, pics: u.pics || "" });
+export const slimUnit = (u) => ({
+  key: u.key, title: u.title, ask: u.ask, given: u.given, givenText: u.givenText, pics: u.pics || "", paper: u.paper || "", match: !!(u.triage && u.triage.route === "match"),
+  why: (u.triage && u.triage.why) || [], items: (u.items || []).map((it) => ({ id: String(it.id), verdict: it.verdict, computed: computedOf(it) })),
+});
 
 /**
  * Where a pull request stands for this reviewer, from what the browser kept of it.
@@ -343,8 +462,8 @@ export function standing(sum, said, sha) {
   const out = { state: "new", done: 0, all: units.length, change: [], unknown: 0 };
   if (!units.length) return out;
   for (const u of units) {
-    const how = standOf(u, said(u.key).v);
-    if (!how) continue;
+    const how = decisionOf(u, said(u.key));
+    if (!how || how === "unfinished") continue; // a change without its reason is not decided yet
     out.done++;
     if (how === "change") out.change.push(u.title || "");
     if (how === "unknown") out.unknown++;
@@ -356,7 +475,7 @@ export function standing(sum, said, sha) {
 
 /** A name for a set of decisions as they are now: it changes when a verdict or a comment does. */
 export function reviewSig(keys, said) {
-  return cardKey(...keys.map((k) => { const s = said(k); return `${k}|${s.v || ""}|${String(s.note || "").trim()}`; }));
+  return cardKey(...keys.map((k) => { const s = said(k); return `${k}|${s.v || ""}|${String(s.note || "").trim()}|${s.kind || ""}|${s.item || ""}`; }));
 }
 
 // -------------------------------------------------------------------- files
@@ -668,9 +787,10 @@ function whyHtml(ctx, folder, unit) {
 export function mapHtml(units, said, foot = "") {
   const rows = { open: [], change: [], same: [] };
   for (const u of units) {
-    const s = said(u.key), how = standOf(u, s.v) || "open";
+    const s = said(u.key), state = decisionOf(u, s), how = state === "unfinished" ? "open" : state || "open";
     let text = esc(u.title);
-    if (how === "change") text += `: ${u.givenText ? `${esc(u.givenText)} → ` : ""}${SAID_LABEL[s.v]}`;
+    if (state === "change" || state === "unfinished") text += `: ${u.givenText ? `${esc(u.givenText)} → ` : ""}${SAID_LABEL[s.v]}`;
+    if (state === "unfinished") text += ' <i class="pen need">needs a reason</i>';
     const note = String(s.note || "").trim();
     if (note) text += ` <i class="pen" title="${esc(note)}">with a comment</i>`;
     if (u.before && how === "open") text += ' <i class="pen new">changed since you decided</i>';
@@ -713,12 +833,21 @@ function boxHtml(unit, details = "", { measure = "", because = "" } = {}) {
     ask = `<span class="ask">The pull request says <b>${esc(unit.givenText)}</b>${unit.items.length > 1 ? ` for ${esc(unit.title)}` : ""}${measure ? ` <span class="meas">(${esc(measure)})</span>` : ""}.</span>${because}` +
       '<span class="opts"><button type="button" data-v="same">Accept</button><button type="button" class="differ">Revise</button></span>';
     mine = `<div class="mine" hidden><span class="ask">Your verdict:</span><span class="opts">${others.map((v) => `<button type="button" data-v="${v}">${VERDICT_LABEL[v]}</button>`).join("")}</span></div>`;
+    // a verdict of the reviewer's own needs the kind of reason check_results.py takes, and for "follows" the result it follows
+    const follows = (unit.followIds || []).map(([id, label]) => `<option value="${esc(id)}">${esc(id)}: ${esc(label)}</option>`).join("");
+    mine += '<div class="why" hidden><span class="ask">Why?</span><span class="kinds" role="group" aria-label="Kind of reason">' +
+      REASON_KINDS.map((k) => `<button type="button" data-kind="${k}">${REASON_LABEL[k]}</button>`).join("") + "</span>" +
+      `<select class="follows" aria-label="The result it follows" hidden><option value="">Pick the result</option>${follows}</select></div>`;
   } else {
     ask = `<span class="ask">Is this OK?</span>${because}<span class="opts"><button type="button" data-v="ok">OK</button><button type="button" data-v="no">Not OK</button></span>`;
   }
+  // why a person is asked (the checker's doubt, or how the prediction differs), and the claims that rest on it
+  const why = ((unit.triage && unit.triage.why) || []).map((w) => `<p class="triage-why">${esc(w)}</p>`).join("");
+  const claims = (unit.claimsOn || []).length ? `<p class="claims-on">Claims on it: ${unit.claimsOn.map((c) => `<span class="chip r-${esc(c.result)}">${esc(c.id)} ${esc(c.result)}</span>`).join(" ")}</p>` : "";
+  const match = unit.triage && unit.triage.route === "match" ? ' data-match="1"' : "";
   // .again: what changed since the reviewer decided, said by the app from what the browser kept
-  return `<div class="dbox" id="d-${unit.key}" data-key="${unit.key}" data-title="${esc(unit.title)}" data-ask="${unit.ask}" data-given="${esc(unit.given)}" data-given-text="${esc(unit.givenText)}" tabindex="-1">` +
-    `${unit.notes || ""}<p class="again" hidden></p><footer class="decide">${ask}${mine}${COMMENT}<span class="state" aria-live="polite"></span>` +
+  return `<div class="dbox" id="d-${unit.key}" data-key="${unit.key}" data-title="${esc(unit.title)}" data-ask="${unit.ask}" data-given="${esc(unit.given)}" data-given-text="${esc(unit.givenText)}"${match} tabindex="-1">` +
+    `${unit.notes || ""}${why}${claims}<p class="again" hidden></p><footer class="decide">${ask}${mine}${COMMENT}<span class="state" aria-live="polite"></span>` +
     `<button type="button" class="linkish addnote" hidden>Add a comment</button><button type="button" class="dgo">Next</button></footer>${details}</div>`;
 }
 export const fileAnchor = (path) => cardKey("file", path).slice(0, 10);
@@ -829,7 +958,7 @@ function codeHtml(ctx, files, folders, outsideBox) {
  * then each main table. aside holds the results the review does not ask about (inReview).
  * tree (the paths of the change) finds the pictures.
  */
-export function paperLayout(folder, results, tree = [], blobs = new Map()) {
+export function paperLayout(folder, results, tree = [], blobs = new Map(), predictions = null) {
   const all = listed(results), items = all.filter(inReview), aside = all.filter((it) => !inReview(it));
   const pid = String((results.paper || {}).id || folder);
   const stations = figureStations(folder, items, tree);
@@ -848,26 +977,70 @@ export function paperLayout(folder, results, tree = [], blobs = new Map()) {
     return `${token(it)}: ${part.length > 48 ? part.slice(0, 47).trimEnd() + "…" : part}`;
   };
   const blocks = tables.map((it) => ({ it, unit: unitOf(pid, String(it.id), titleOf(it), [it]) }));
-  return { pid, all, aside, stations, blocks, units: [...stations.map((st) => st.unit), ...blocks.map((b) => b.unit)] };
+  // the paper's claims are approved by a person, as a list: it asks again when a claim changes
+  const claims = claimsOf(results);
+  let claimsUnit = null;
+  if (claims.list.length) {
+    const sign = claims.list.map((c) => [c.id, squash(c.text), squash(c.where), c.result, (Array.isArray(c.items) ? c.items : []).join(",")].join("|"));
+    claimsUnit = { key: cardKey(pid, "claims", ...sign), title: "The paper's claims", ask: "ok", given: "", givenText: "", items: [], paper: pid, triage: { route: "person", why: [] } };
+  }
+  const units = [...stations.map((st) => st.unit), ...blocks.map((b) => b.unit)];
+  const ids = all.map((it) => [String(it.id), String(it.label ?? it.id)]);
+  for (const u of units) {
+    const own = new Set(u.items.map((it) => String(it.id)));
+    u.triage = triageOf(u, predictions, claims.byItem);
+    u.followIds = ids.filter(([id]) => !own.has(id));
+    u.claimsOn = [...new Set(u.items.flatMap((it) => claims.byItem.get(String(it.id)) || []))];
+  }
+  return { pid, all, aside, stations, blocks, claims, claimsUnit, units: claimsUnit ? [...units, claimsUnit] : units };
 }
 /** The decisions a paper's results ask for, as the browser keeps them. */
 export const paperUnits = (folder, results) => paperLayout(folder, results).units.map(slimUnit);
 
 const MAP_SLOT = '<section class="rmap" aria-label="Your review"></section>';
-function paperHtml(ctx, paper, idx, blobs) {
+const TRIAGE_SLOT = '<section class="triage" aria-label="What needs you"></section>';
+/** A link to a result of the paper, by its name: "Fig. 1", "Table 1", or its label. */
+function itemLink(byId, id) {
+  const it = byId.get(String(id));
+  if (!it) return `<span class="missing">${esc(id)} (not in results.json)</span>`;
+  const name = it.kind === "figure" || it.kind === "table" ? token(it) : String(it.label ?? it.id);
+  return `<a href="#i-${esc(it.id)}">${esc(name)}</a>`;
+}
+/** The paper's claims, each with where it is, what tested it, its result and the results it rests on; then the one decision on the list. */
+function claimsHtml(idx, claims, claimsUnit, items) {
+  if (!claims.list.length) return `<section id="claims-${idx}" class="sec"><h2>Claims</h2><p class="note">results.json lists no claims.</p></section>`;
+  const byId = new Map(items.map((it) => [String(it.id), it]));
+  const rows = claims.list.map((c) => {
+    const rests = (Array.isArray(c.items) ? c.items : []).map((id) => itemLink(byId, id)).join(", ");
+    return `<li class="claim"><span class="chip r-${esc(c.result)}">${esc(c.result)}</span><span class="ctext">${esc(c.text)}</span>` +
+      `<span class="cwhere">${esc(c.where)}</span>${c.test ? `<span class="ctest">Test: ${esc(c.test)}</span>` : ""}<span class="crest">Rests on: ${rests || "nothing listed"}</span></li>`;
+  }).join("");
+  return `<section id="claims-${idx}" class="sec"><h2>Claims</h2><p class="note">The claims the pull request took from the paper, and whether each holds. Is the list right?</p>` +
+    `<div class="cblock"><ul class="claims-list">${rows}</ul>${boxHtml(claimsUnit)}</div></section>`;
+}
+/** The figures or tables that match a trusted prediction and the checker: closed, at the end of their section. */
+function matchedHtml(parts, noun) {
+  return parts.length ? `<details class="matched"><summary>${parts.length} ${noun}${parts.length === 1 ? "" : "s"} match the AI prediction and the checker</summary>${parts.join("")}</details>` : "";
+}
+function paperHtml(ctx, paper, idx, blobs, predictions) {
   const { folder, results, baseResults, tree } = paper;
-  const { pid, all: items, aside, stations, blocks, units } = paperLayout(folder, results, tree, blobs);
+  const { pid, all: items, aside, stations, blocks, claims, claimsUnit, units } = paperLayout(folder, results, tree, blobs, predictions);
   if (baseResults) {
     const old = new Map((baseResults.items || []).map((it) => [it && it.id, JSON.stringify(it)]));
     for (const it of items) it._changed = old.get(it.id) !== JSON.stringify(it);
   }
   const meta = results.paper || {};
   const counts = Object.fromEntries(VERDICTS.map((v) => [v, items.filter((it) => it.verdict === v).length]));
-  const tables = blocks.map(({ it, unit }) => {
+  const isMatch = (unit) => unit.triage && unit.triage.route === "match";
+  const tableHtml = ({ it, unit }) => {
     const why = whyHtml(ctx, folder, unit);
     return `<div class="nblock"><h4>${esc(token(it))}</h4>${itemRow(it)}` +
       `${boxHtml(unit, why ? `<details class="info"><summary>Details: why</summary>${why}</details>` : "", { because: becauseHtml(unit) })}</div>`;
-  }).join("");
+  };
+  // what needs a person comes first and open; what matches is closed at the end of its section
+  const tables = blocks.filter((b) => !isMatch(b.unit)).map(tableHtml).join("") + matchedHtml(blocks.filter((b) => isMatch(b.unit)).map(tableHtml), "table");
+  const figures = stations.filter((st) => !isMatch(st.unit)).map((st) => stationHtml(ctx, folder, st)).join("") +
+    matchedHtml(stations.filter((st) => isMatch(st.unit)).map((st) => stationHtml(ctx, folder, st)), "figure");
   // what the review does not ask about: as the pull request gives it, closed, with no decision
   let rest = "";
   if (aside.length) {
@@ -888,12 +1061,25 @@ function paperHtml(ctx, paper, idx, blobs) {
   const changed = items.filter((it) => it._changed).length;
   const changedNote = baseResults && changed ? `<p class="note">This change touches ${changed} of ${items.length} items; they are marked <span class="chip new">changed here</span>.</p>` : "";
   const nav = `<nav class="tabs" aria-label="Sections"><a href="#figures-${idx}">Figures <b>${stations.length}</b></a>` +
-    `<a href="#tables-${idx}">Tables <b>${blocks.length}</b></a><a href="#code">Code</a></nav>`;
+    `<a href="#tables-${idx}">Tables <b>${blocks.length}</b></a><a href="#claims-${idx}">Claims <b>${claims.list.length}</b></a><a href="#code">Code</a></nav>`;
   const html = `<section class="paper" data-paper="${esc(pid)}"><div class="phead"><p class="pid"><span class="pmc">${esc(pid)}</span> ${cite}</p>` +
-    `<h1>${esc(meta.title || folder)}</h1>${verdictBar(counts)}${changedNote}${nav}${idx === 0 ? MAP_SLOT : ""}</div>` +
-    `<section id="figures-${idx}" class="sec"><h2>Figures</h2>${stations.map((st) => stationHtml(ctx, folder, st)).join("") || '<p class="note">No main figure in results.json.</p>'}</section>` +
-    `<section id="tables-${idx}" class="sec"><h2>Tables</h2>${tables || '<p class="note">No main table in results.json.</p>'}</section>${rest}</section>`;
+    `<h1>${esc(meta.title || folder)}</h1>${verdictBar(counts)}${changedNote}${nav}${idx === 0 ? TRIAGE_SLOT + MAP_SLOT : ""}</div>` +
+    `<section id="figures-${idx}" class="sec"><h2>Figures</h2>${figures || '<p class="note">No main figure in results.json.</p>'}</section>` +
+    `<section id="tables-${idx}" class="sec"><h2>Tables</h2>${tables || '<p class="note">No main table in results.json.</p>'}</section>${claimsHtml(idx, claims, claimsUnit, items)}${rest}</section>`;
   return [html, { id: pid, title: String(meta.title || folder), counts, units: units.map(slimUnit) }];
+}
+/**
+ * What needs the reviewer, above the review: with no trusted prediction, everything, and nothing is
+ * approved in bulk; with one, the figures and tables that match it and the checker, and one button
+ * that approves them as the pull request says.
+ */
+function triageHtml(units, predicted) {
+  const matched = units.filter((u) => u.match), n = units.length, k = matched.length;
+  if (!predicted) return '<p class="tnote">No trusted AI prediction is available, so nothing is approved in bulk. Each figure and table needs your decision.</p>';
+  if (!k) return `<p class="tnote">None of the ${n} matches the AI prediction and the checker, so nothing is approved in bulk. Each needs your decision.</p>`;
+  return `<p class="tnote">${k} of ${n} match the AI prediction and the checker. ${n - k === 1 ? "The other one needs you." : `The other ${n - k} need you.`}</p>` +
+    `<p class="tlist">${matched.map((u) => `<button type="button" class="mchip" data-key="${esc(u.key)}">${esc(u.title)}</button>`).join("")}</p>` +
+    `<p><button type="button" class="btn rest">Approve the ${k} that match</button></p>`;
 }
 
 /**
@@ -909,7 +1095,7 @@ export function reviewHtml(review, ctx) {
   const sections = [], summaries = [];
   const blobs = new Map(review.files.filter((f) => f.sha).map((f) => [f.path, f.sha]));
   review.papers.forEach((paper, idx) => {
-    const [html, summary] = paperHtml(ctx, paper, idx, blobs);
+    const [html, summary] = paperHtml(ctx, paper, idx, blobs, paper.predictions || review.predictions || null);
     sections.push(html);
     summaries.push(summary);
   });
@@ -940,14 +1126,19 @@ export function reviewHtml(review, ctx) {
   const chips = (review.draft ? '<span class="chip">draft</span>' : "") + '<span class="ci"></span>';
   // a pull request takes the review; a branch has none, so its review is copied. The app names the button for what it does next.
   const send = review.number ? "Add review" : "Copy review";
+  // only what matches a trusted prediction and the checker is approved in bulk; everything else is decided one by one
+  const all = summaries.flatMap((p) => p.units).concat(outside ? [outside] : []);
+  const predicted = review.papers.some((p) => p.predictions || review.predictions);
+  const triage = triageHtml(all, predicted), matches = all.filter((u) => u.match).length;
+  const bulk = matches ? `<button type="button" class="btn rest">Approve the ${matches} that match</button>` : "";
   const html = `<header class="top"><div class="wrap"><a class="back" href="./">All reviews</a><span class="refline">${esc(review.repo)} · ${bits.join(" · ")} ${chips}</span></div></header>` +
-    `<main class="wrap">${sections.join("")}<section id="code" class="sec"><h2>Code</h2>${shared.length ? "" : notes}${code}</section>` +
-    '<div class="restbar" hidden><span class="restnote"></span><button type="button" class="btn rest">Accept these as the pull request says</button></div></main>' +
+    `<main class="wrap">${sections.join("").replace(TRIAGE_SLOT, `<section class="triage" aria-label="What needs you">${triage}</section>`)}<section id="code" class="sec"><h2>Code</h2>${shared.length ? "" : notes}${code}</section>` +
+    `${bulk ? `<div class="restbar" hidden><span class="restnote"></span>${bulk}</div>` : ""}</main>` +
     '<div class="deckbar"><button type="button" class="dprev" aria-label="Previous card">‹</button><span class="dtitle"></span><span class="dcount"></span>' +
     '<button type="button" class="dnext" aria-label="Next card">›</button><button type="button" class="linkish dpage">Whole page</button><span class="dprog"><i></i></span></div>' +
     `<div class="deckend" hidden><div><p class="dhead">That was the last card</p><p class="dsum"></p>${MAP_SLOT}` +
     '<p><button type="button" class="btn dfirst">Go to the first one not decided</button></p>' +
-    '<p><button type="button" class="btn rest">Accept these as the pull request says</button></p>' +
+    `${bulk ? `<p>${bulk}</p>` : ""}` +
     `<p><button type="button" class="send">${send}</button> <a class="btn" href="${esc(review.url)}" rel="noopener">GitHub</a></p><p class="sendnote" role="status" hidden></p></div></div>` +
     '<div class="bar"><div class="wrap"><span class="progress"><b class="done">0</b> of <b class="all">0</b> decided<span class="chg"></span></span>' +
     '<button type="button" class="btn next">Next not decided</button><button type="button" class="btn dcards">Cards</button><span class="grow"></span>' +

@@ -434,19 +434,31 @@ const dkey = (repo, k) => `rv:${repo}:${k}`;
 const decision = (repo, k) => store.get(dkey(repo, k)) || {};
 
 /**
- * What the reviewer said in one box: {v, note}. v is a verdict (agrees, partly, differs), "pr"
- * (as the pull request says), or "ok" / "no". Decisions saved by older versions keep their note only.
+ * What the reviewer said in one box: {v, note, kind, item}. v is a verdict (agrees, partly, differs),
+ * "pr" (as the pull request says), or "ok" / "no". kind is the kind of reason check_results.py takes
+ * (core.REASON_KINDS) and item the result it follows, for kind follows; note is the reason's text.
+ * Decisions saved by older versions keep their note only.
  */
-const said = (repo, k) => { const s = decision(repo, k); return { v: ["agrees", "partly", "differs", "pr", "ok", "no"].includes(s.v) ? s.v : "", note: s.note || "" }; };
+const said = (repo, k) => {
+  const s = decision(repo, k);
+  return { v: ["agrees", "partly", "differs", "pr", "ok", "no"].includes(s.v) ? s.v : "", note: s.note || "", kind: core.REASON_KINDS.includes(s.kind) ? s.kind : "", item: typeof s.item === "string" ? s.item : "" };
+};
 const LABEL = core.SAID_LABEL;
 /** Whether what the reviewer said is what the pull request says. */
 const agreesWithPr = (box, v) => core.standOf({ given: box.dataset.given }, v) === "same";
+/** How a box's decision stands (core.decisionOf): "", "same", "change", or "unfinished", a change without its reason. */
+const stateOf = (box, s) => core.decisionOf({ key: box.dataset.key, ask: box.dataset.ask, given: box.dataset.given }, s);
+const problemOf = (box, s) => core.reasonProblem({ key: box.dataset.key, ask: box.dataset.ask, given: box.dataset.given }, s);
 
 function wireReview(review, c, summary) {
   const repo = review.repo;
   const boxes = [...app.querySelectorAll(".dbox")];
   const grow = (ta) => { ta.style.height = "auto"; ta.style.height = Math.max(36, ta.scrollHeight + 2) + "px"; };
-  const open = () => boxes.filter((x) => !said(repo, x.dataset.key).v);
+  // not decided: nothing said, or a change that still lacks its reason
+  const open = () => boxes.filter((x) => { const st = stateOf(x, said(repo, x.dataset.key)); return !st || st === "unfinished"; });
+  // what matches a trusted prediction and the checker is closed at the end of its section; what needs a person comes first
+  const isMatched = (box) => box.dataset.match === "1";
+  const openMatched = () => open().filter(isMatched);
   const unitOf = (box) => summary.units.find((u) => u.key === box.dataset.key) || {};
   const saveUnits = () => store.set(sumKey(repo, review.label), { sha: review.sha, keys: summary.keys, units: summary.units });
   // what the pull request changed since the reviewer decided: said above the question, until it is decided again or seen
@@ -486,8 +498,9 @@ function wireReview(review, c, summary) {
     box.dataset.v = s.v;
     box.dataset.same = String(agreesWithPr(box, s.v));
     const again = paintAgain(box, s);
-    const block = box.closest(".station, .nblock, .outside");
-    if (block) block.dataset.mine = !s.v ? (again ? "again" : "") : agreesWithPr(box, s.v) ? "same" : "change";
+    const state = stateOf(box, s);
+    const block = box.closest(".station, .nblock, .outside, .cblock");
+    if (block) block.dataset.mine = !s.v ? (again ? "again" : "") : state === "unfinished" ? "unfinished" : agreesWithPr(box, s.v) ? "same" : "change";
     const same = !!s.v && agreesWithPr(box, s.v), change = !!s.v && !same;
     // Revise is open while the reviewer picks a verdict of their own, and stays open once there is one
     const differs = box.dataset.ask === "verdict" && (change || box.dataset.open === "1");
@@ -495,15 +508,27 @@ function wireReview(review, c, summary) {
     box.querySelector(".differ")?.setAttribute("aria-pressed", String(differs));
     const panel = box.querySelector(".mine");
     if (panel) panel.hidden = !differs;
+    // the reason of a verdict of the reviewer's own: its kind, and for "follows" the result it follows
+    const why = box.querySelector(".why");
+    if (why) {
+      why.hidden = !differs;
+      why.querySelectorAll("[data-kind]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.kind === s.kind)));
+      const pick = why.querySelector(".follows");
+      pick.hidden = s.kind !== "follows";
+      if (document.activeElement !== pick) pick.value = s.item;
+    }
     // the reason shows where the reviewer revises the verdict; a comment on what is accepted is one click away
     const ta = box.querySelector("textarea"), noted = differs || change || !!s.note || box.dataset.note === "1";
     ta.hidden = !noted;
-    ta.placeholder = differs || change ? "Why? For the author" : "Comment for the author";
+    ta.placeholder = differs || change ? "Why? For the author (needed)" : "Comment for the author";
     box.querySelector(".addnote").hidden = !(same && !noted);
     if (document.activeElement !== ta) ta.value = s.note;
     if (noted && ta.value) grow(ta);
-    box.querySelector(".state").textContent = !s.v ? "" : s.v === "pr" ? "You accept what the pull request says" : box.dataset.ask === "ok" ? LABEL[s.v]
+    const said_ = !s.v ? "" : s.v === "pr" ? "You accept what the pull request says" : box.dataset.ask === "ok" ? LABEL[s.v]
       : agreesWithPr(box, s.v) ? `You accept: ${LABEL[s.v]}` : `You say: ${LABEL[s.v]}`;
+    // a change is not decided until it says why
+    box.querySelector(".state").textContent = state === "unfinished" ? `${said_}. Not decided yet: ${problemOf(box, s)}` : said_;
+    box.dataset.unfinished = String(state === "unfinished");
   };
   const rest = app.querySelector(".restbar");
   // the decisions at a glance, apart by how they stand; a name goes to its figure or table
@@ -556,23 +581,28 @@ function wireReview(review, c, summary) {
     maps.forEach((m) => { m.innerHTML = html; });
     paintSend();
   };
-  maps.forEach((m) => m.addEventListener("click", (ev) => {
+  [...maps, ...app.querySelectorAll(".triage")].forEach((m) => m.addEventListener("click", (ev) => {
     const chip = ev.target.closest("[data-key]"), box = chip && boxes.find((x) => x.dataset.key === chip.dataset.key);
     if (!box) return;
     if (deck.on) deck.show(deck.cards.findIndex((x) => x.contains(box)));
     else goTo(box);
   }));
-  const progress = () => {
-    say(""); // what the button said about the review is of before this decision
-    const left = open().length;
-    const change = boxes.filter((x) => { const v = said(repo, x.dataset.key).v; return v && !agreesWithPr(x, v); }).length;
+  const rests = [...app.querySelectorAll(".rest")];
+  const progress = (quiet = false) => {
+    if (!quiet) say(""); // what the button said about the review is of before this decision
+    const left = open().length, matched = openMatched().length;
+    const change = boxes.filter((x) => stateOf(x, said(repo, x.dataset.key)) === "change").length;
     app.querySelector(".bar .chg").textContent = change ? ` · ${change} to change` : "";
     paintMap();
     app.querySelector(".bar .done").textContent = boxes.length - left;
     app.querySelector(".bar .all").textContent = boxes.length;
     app.querySelector(".next").hidden = !left;
-    rest.hidden = !left;
-    rest.querySelector(".restnote").textContent = left === 1 ? "1 is not decided yet." : `${left} are not decided yet.`;
+    // only what matches a trusted prediction and the checker is approved in bulk
+    rests.forEach((b) => { b.textContent = `Approve the ${matched} that match`; b.hidden = !matched; });
+    if (rest) {
+      rest.hidden = !matched;
+      rest.querySelector(".restnote").textContent = `${left === 1 ? "1 is" : `${left} are`} not decided yet; ${matched} of them match${matched === 1 ? "es" : ""} the AI prediction and the checker.`;
+    }
   };
   boxes.forEach((box) => {
     paint(box);
@@ -584,6 +614,15 @@ function wireReview(review, c, summary) {
       paint(box);
       progress();
     };
+    // the kind of reason: a second click takes it back; "follows" asks for the result it follows
+    const keep = (more) => { store.set(dkey(repo, box.dataset.key), { ...said(repo, box.dataset.key), ...more }); paint(box); progress(true); };
+    box.querySelectorAll(".why [data-kind]").forEach((b) => b.addEventListener("click", () => {
+      const on = b.getAttribute("aria-pressed") === "true";
+      keep({ kind: on ? "" : b.dataset.kind });
+      const next = !on && b.dataset.kind === "follows" ? box.querySelector(".follows") : box.querySelector("textarea");
+      if (window.matchMedia("(pointer: fine)").matches) next.focus({ preventScroll: true });
+    }));
+    box.querySelector(".follows")?.addEventListener("change", (ev) => keep({ item: ev.target.value }));
     box.querySelectorAll(".decide [data-v]").forEach((b) => b.addEventListener("click", () => {
       const s = said(repo, box.dataset.key), inPanel = !!b.closest(".mine");
       // Accept: the pull request's own verdict where it gives one. A second click takes a decision back.
@@ -607,7 +646,8 @@ function wireReview(review, c, summary) {
       s.note = ta.value;
       store.set(dkey(repo, box.dataset.key), s);
       grow(ta);
-      paintMap();
+      paint(box); // the reason can finish a decision, or take it back
+      progress(true);
     });
   });
   // What is accepted is passed: on a card the next card comes, on the page the next figure or table
@@ -616,7 +656,8 @@ function wireReview(review, c, summary) {
     if (deck.on) return deck.decided(box);
     const s = said(repo, box.dataset.key);
     if (!s.v || !agreesWithPr(box, s.v) || s.note.trim()) return;
-    const next = boxes.slice(boxes.indexOf(box) + 1).find((x) => !said(repo, x.dataset.key).v);
+    const left = open(), after = left.filter((x) => boxes.indexOf(x) > boxes.indexOf(box));
+    const next = after.find((x) => !isMatched(x)) || after[0];
     if (!next) return;
     next.focus({ preventScroll: true });
     (next.closest(".station, .nblock, .outside") || next).scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
@@ -624,15 +665,23 @@ function wireReview(review, c, summary) {
   // the box the reviewer was in last: "next" goes on from there, also after a click on the button itself
   let last = null;
   boxes.forEach((box) => box.addEventListener("focusin", () => { last = box; }));
-  const goTo = (box) => { if (box) { box.focus({ preventScroll: true }); box.scrollIntoView({ block: "center" }); } };
+  // a box among what matches is behind a closed list: it opens first
+  const reveal = (el) => { for (let d = el && el.closest("details"); d; d = d.parentElement && d.parentElement.closest("details")) d.open = true; };
+  const goTo = (box) => { if (box) { reveal(box); box.focus({ preventScroll: true }); box.scrollIntoView({ block: "center" }); } };
+  // the next one not decided: what needs a person first, then what matches
   app.querySelector(".next").addEventListener("click", () => {
-    const left = open(), at = boxes.indexOf(last);
-    goTo(left.find((x) => boxes.indexOf(x) > at) || left[0]);
+    const left = open(), at = boxes.indexOf(last), first = left.filter((x) => !isMatched(x));
+    const from = (xs) => xs.find((x) => boxes.indexOf(x) > at) || xs[0];
+    goTo(first.length ? from(first) : from(left));
   });
-  // everything not decided: as the pull request says (its own verdict where it gives one, OK where the question is OK)
-  app.querySelectorAll(".rest").forEach((b) => b.addEventListener("click", () => {
-    for (const box of open()) {
-      const v = box.dataset.ask === "ok" ? "ok" : ["agrees", "partly", "differs"].includes(box.dataset.given) ? box.dataset.given : "pr";
+  // a claim's result, by its link: the list it is in opens
+  app.querySelectorAll('.claims-list a[href^="#i-"]').forEach((a) => a.addEventListener("click", () => reveal(document.getElementById(a.getAttribute("href").slice(1)))));
+  // What matches a trusted prediction and the checker, and is not decided: as the pull request says. Nothing else is
+  // approved in bulk: a figure or table that needs a person is decided by the reviewer, one by one.
+  rests.forEach((b) => b.addEventListener("click", () => {
+    for (const box of openMatched()) {
+      if (box.dataset.ask !== "verdict") continue;
+      const v = ["agrees", "partly", "differs"].includes(box.dataset.given) ? box.dataset.given : "pr";
       store.set(dkey(repo, box.dataset.key), { ...said(repo, box.dataset.key), v });
       box.dataset.open = "";
       paint(box);
@@ -646,7 +695,8 @@ function wireReview(review, c, summary) {
   const narrow = window.matchMedia("(max-width: 700px)");
   const deck = {
     on: false, at: 0,
-    cards: [...app.querySelectorAll(".station, .nblock, .outside")].filter((x) => x.querySelector(".dbox")),
+    // what matches is approved with one button at the end; the cards are what needs a person
+    cards: [...app.querySelectorAll(".station, .nblock, .outside, .cblock")].filter((x) => x.querySelector(".dbox") && !x.closest("details.matched")),
     bar: app.querySelector(".deckbar"), end: app.querySelector(".deckend"),
     box(i) { return this.cards[i] && this.cards[i].querySelector(".dbox"); },
     refresh() {
@@ -660,8 +710,9 @@ function wireReview(review, c, summary) {
       this.bar.querySelector(".dnext").disabled = end;
       this.bar.querySelector(".dprog i").style.width = `${all ? ((all - left) / all) * 100 : 0}%`;
       this.end.querySelector(".dsum").textContent = left ? `${all - left} of ${all} decided. ${left} ${left === 1 ? "is" : "are"} not decided yet.` : `All ${all} decided.`;
-      this.end.querySelector(".dfirst").parentElement.hidden = !left;
-      this.end.querySelector(".rest").parentElement.hidden = !left;
+      this.end.querySelector(".dfirst").parentElement.hidden = !this.cards.some((x) => open().includes(x.querySelector(".dbox")));
+      const bulk = this.end.querySelector(".rest");
+      if (bulk) bulk.parentElement.hidden = !openMatched().length;
     },
     show(i) {
       this.at = Math.max(0, Math.min(this.cards.length, i));
@@ -675,7 +726,7 @@ function wireReview(review, c, summary) {
     enter() {
       this.on = true;
       document.body.classList.add("deck");
-      const first = this.cards.findIndex((x) => !said(repo, x.querySelector(".dbox").dataset.key).v);
+      const first = this.cards.findIndex((x) => open().includes(x.querySelector(".dbox")));
       this.show(first === -1 ? this.cards.length : first);
     },
     leave() {
@@ -701,7 +752,7 @@ function wireReview(review, c, summary) {
   deck.bar.querySelector(".dnext").addEventListener("click", () => deck.show(deck.at + 1));
   deck.bar.querySelector(".dpage").addEventListener("click", () => { store.set("rv:view", "page"); deck.leave(); });
   app.querySelector(".dcards").addEventListener("click", () => { store.del("rv:view"); deck.enter(); });
-  deck.end.querySelector(".dfirst").addEventListener("click", () => deck.show(deck.cards.findIndex((x) => !said(repo, x.querySelector(".dbox").dataset.key).v)));
+  deck.end.querySelector(".dfirst").addEventListener("click", () => deck.show(deck.cards.findIndex((x) => open().includes(x.querySelector(".dbox")))));
   boxes.forEach((box) => box.querySelector(".dgo").addEventListener("click", () => deck.show(deck.at + 1)));
   narrow.onchange = () => { if (!app.contains(deck.bar)) return; if (wantsCards() && !deck.on) deck.enter(); else if (!narrow.matches && deck.on) deck.leave(); };
   progress();
@@ -719,10 +770,11 @@ function wireReview(review, c, summary) {
     const change = [], notOk = [], noted = [], fine = [], undecided = [];
     for (const x of boxes) {
       const s = said(repo, x.dataset.key), note = s.note.trim().replace(/\s*\n\s*/g, " ");
-      const title = `**${x.dataset.title}**`, given = x.dataset.givenText;
+      const title = `**${x.dataset.title}**`, given = x.dataset.givenText, state = stateOf(x, s);
       if (!s.v) undecided.push(`- ${title}${note ? ": " + note : ""}`);
+      else if (state === "unfinished") undecided.push(`- ${title}: ${s.v === "no" ? "Not OK" : `${given} → ${LABEL[s.v]}`}, without its reason${note ? ": " + note : ""}`);
       else if (s.v === "no") notOk.push(`- ${title}${note ? ": " + note : ""}`);
-      else if (!agreesWithPr(x, s.v)) change.push(`- ${title}: ${given} → ${LABEL[s.v]}.${note ? " " + note : ""}`);
+      else if (!agreesWithPr(x, s.v)) change.push(`- ${title}: ${given} → ${LABEL[s.v]}. ${core.REASON_LABEL[s.kind]}${s.kind === "follows" ? ` (${s.item})` : ""}: ${note}`);
       else if (note) noted.push(`- ${title}${given ? ` (${given})` : ""}: ${note}`);
       else fine.push(x.dataset.title + (given ? ` (${given})` : ""));
     }
@@ -731,6 +783,9 @@ function wireReview(review, c, summary) {
     }
     if (fine.length) out.push(`**Accepted (${fine.length}):** ${fine.join("; ")}`, "");
     if (undecided.length) out.push(`**Not decided (${undecided.length})**`, ...undecided, "");
+    // the verdicts to change as review blocks for results.json, each by the id of its result
+    const blocks = core.reviewBlocksText(core.reviewBlocks(summary.units, (k) => said(repo, k)), { repo, pull: review.number || null, sha: review.sha });
+    if (blocks) out.push(blocks, "");
     out.push(`_From the review page: ${location.href.split("#")[0]}_`);
     return out.join("\n");
   };

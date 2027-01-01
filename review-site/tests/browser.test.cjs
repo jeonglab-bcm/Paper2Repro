@@ -131,8 +131,13 @@ async function small(browser, base) {
     assert.equal(await page.locator("#fig-2 .dbox").count(), 1);
     assert.equal(await page.locator("#i-table1 + .dbox").count(), 1);
     assert.equal(await page.locator("#code .dbox").count(), 1);
-    assert.deepEqual(await page.locator("h2").allTextContents(), ["Figures", "Tables", "Code"]);
-    assert.deepEqual(await page.locator(".tabs a").evaluateAll((as) => as.map((a) => a.childNodes[0].textContent.trim())), ["Figures", "Tables", "Code"]);
+    assert.deepEqual(await page.locator("h2").allTextContents(), ["Figures", "Tables", "Claims", "Code"]);
+    assert.deepEqual(await page.locator(".tabs a").evaluateAll((as) => as.map((a) => a.childNodes[0].textContent.trim())), ["Figures", "Tables", "Claims", "Code"]);
+    assert.equal(await page.locator("#claims-0 .note").textContent(), "results.json lists no claims.");
+    // no trusted AI prediction: the page says so, and nothing is approved in bulk
+    assert.equal(await page.locator(".triage").textContent(), "No trusted AI prediction is available, so nothing is approved in bulk. Each figure and table needs your decision.");
+    assert.equal(await page.locator(".rest").count(), 0);
+    assert.equal(await page.locator("details.matched").count(), 0);
     // the number in the text is not asked: it is listed below the tables, closed, with no decision
     const aside = page.locator("details.aside");
     assert.equal(await aside.locator("summary").first().textContent(), "Not asked: 1 number in the text");
@@ -169,16 +174,37 @@ async function small(browser, base) {
     assert.equal(await fig.locator("textarea").isVisible(), false);
     await fig.locator(".differ").click();
     assert.deepEqual(await fig.locator(".mine button:visible").allTextContents(), ["Agrees", "Differs"]); // not Partly again
-    assert.equal(await fig.locator("textarea").getAttribute("placeholder"), "Why? For the author");
+    assert.equal(await fig.locator("textarea").getAttribute("placeholder"), "Why? For the author (needed)");
     assert.equal(await page.locator(".bar .done").textContent(), "0"); // nothing is decided by Revise alone
     await fig.locator(".differ").click(); // and it closes again
     assert.equal(await fig.locator(".mine").isVisible(), false);
     assert.equal(await fig.locator("textarea").isVisible(), false);
     await fig.locator(".differ").click();
     await fig.locator('.mine button[data-v="agrees"]').click();
-    assert.equal(await fig.locator(".state").textContent(), "You say: Agrees");
+    // a verdict of your own is not decided until it says why: the kind of reason, and the reason itself
+    assert.equal(await fig.locator(".state").textContent(), "You say: Agrees. Not decided yet: Pick why: method noise, paper error, follows another result, data release or judgment.");
+    assert.equal(await page.locator(".bar .done").textContent(), "0");
+    assert.deepEqual(await fig.locator(".why .kinds button:visible").allTextContents(), ["Method noise", "Paper error", "Follows another result", "Data release", "Judgment"]);
     assert.equal(await page.evaluate(() => document.activeElement.tagName), "TEXTAREA"); // the reason is next
     await fig.locator("textarea").fill("The curve agrees within noise.");
+    assert.match(await fig.locator(".state").textContent(), /Not decided yet: Pick why/);
+    assert.deepEqual(await page.locator(".phead .rmap .m-open .mchip").first().textContent(), "Fig. 1: Partly → Agrees needs a reason with a comment");
+    // "follows" names the result it follows, by its id
+    await fig.locator('.why button[data-kind="follows"]').click();
+    assert.equal(await fig.locator(".follows").isVisible(), true);
+    assert.equal(await fig.locator(".state").textContent(), "You say: Agrees. Not decided yet: Pick the result it follows.");
+    assert.deepEqual((await fig.locator(".follows option").allTextContents()).slice(0, 3), ["Pick the result", "table1: Table 1, two methods", "text.n: Number of chains"]);
+    await fig.locator(".follows").selectOption("table1");
+    assert.equal(await fig.locator(".state").textContent(), "You say: Agrees");
+    assert.equal(await page.locator(".bar .done").textContent(), "1");
+    // a reason that says nothing is not a reason
+    await fig.locator("textarea").fill("Partly → Agrees");
+    assert.match(await fig.locator(".state").textContent(), /Not decided yet: Say why in your own words/);
+    await fig.locator("textarea").fill("The curve agrees within noise.");
+    await fig.locator('.why button[data-kind="noise"]').click();
+    assert.equal(await fig.locator(".follows").isVisible(), false);
+    assert.equal(await fig.locator(".state").textContent(), "You say: Agrees");
+    assert.deepEqual(await fig.locator(".why button[aria-pressed=true]").allTextContents(), ["Method noise"]);
     // Accept passes it: one click, and the next one not decided comes to the top
     await table.locator('button[data-v="same"]').click();
     assert.equal(await table.locator(".state").textContent(), "You accept: Differs");
@@ -196,11 +222,13 @@ async function small(browser, base) {
     await table.locator(".differ").click();
     assert.deepEqual([await table.locator(".state").textContent(), await page.locator(".bar .done").textContent()], ["", "1"]);
     await table.locator('.mine button[data-v="partly"]').click();
-    assert.equal(await table.locator(".state").textContent(), "You say: Partly");
+    assert.match(await table.locator(".state").textContent(), /^You say: Partly\. Not decided yet: Pick why/);
     await table.locator('button[data-v="same"]').click();
     assert.equal(await table.locator(".state").textContent(), "You accept: Differs");
     assert.equal(await drawing.locator(".ask").textContent(), "Is this OK?");
     await drawing.locator('button[data-v="no"]').click();
+    assert.equal(await drawing.locator(".state").textContent(), "Not OK. Not decided yet: Write what is not OK.");
+    assert.equal(await drawing.locator(".why").count(), 0); // no kind: Not OK is not a verdict
     await drawing.locator("textarea").fill("Draw it.");
     assert.equal(await drawing.locator(".state").textContent(), "Not OK");
     assert.equal(await page.locator(".bar .done").textContent(), "3");
@@ -223,24 +251,32 @@ async function small(browser, base) {
     assert.equal(mock.state.reviews.length, 0);
     const text = await page.evaluate(() => navigator.clipboard.readText());
     assert.match(text, /### Review of PMC1 at [0-9a-f]{7} \(#7\)/);
-    assert.match(text, /\*\*Verdicts to change \(1\)\*\*\n- \*\*Fig\. 1\*\*: Partly → Agrees\. The curve agrees within noise\./);
+    assert.match(text, /\*\*Verdicts to change \(1\)\*\*\n- \*\*Fig\. 1\*\*: Partly → Agrees\. Method noise: The curve agrees within noise\./);
+    // and as review blocks for results.json, by the id of each result, with the reason as {kind, text}
+    const block = /\*\*Review blocks for results\.json\*\* \(by and url: this review\)\n\n```json\n([\s\S]*?)\n```/.exec(text);
+    assert.ok(block, text);
+    assert.deepEqual(JSON.parse(block[1]), {
+      schema: "paper2repro/review-decisions/v1", repo: "o/r", pull: 7, sha: await page.evaluate(() => JSON.parse(localStorage["rv:sum:o/r:#7"]).sha),
+      reviews: [{ paper: "PMC1", item: "fig1.curve", verdict: "agrees", computed: "partly", reason: { kind: "noise", text: "The curve agrees within noise." } }],
+    });
     assert.match(text, /\*\*Not OK \(1\)\*\*\n- \*\*Fig\. 2\*\*: Draw it\./);
     assert.match(text, /\*\*Accepted \(1\):\*\* Table 1 \(Differs\)/);
     assert.match(text, /\*\*Not decided \(2\)\*\*\n- \*\*Table 2\*\*\n- \*\*Changes outside the paper folder\*\*/);
     assert.match(await page.locator(".phead .rmap .mfoot").textContent(), /^Review copied .+\. Nothing changed since\.$/);
   });
 
-  await step("the next one not decided is one click away, and the rest can follow the pull request", async () => {
+  await step("the next one not decided is one click away, and each is decided by the reviewer", async () => {
     await page.locator(".next").click();
     assert.equal(await page.evaluate(() => document.activeElement.dataset.title), "Table 2");
     await page.locator(".next").click();
     assert.equal(await page.evaluate(() => document.activeElement.dataset.title), "Changes outside the paper folder");
-    assert.equal(await page.locator(".restnote").textContent(), "2 are not decided yet.");
-    await page.locator(".restbar .rest").click();
+    // with no trusted AI prediction nothing is approved in bulk: there is no button for the rest
+    assert.equal(await page.locator(".restbar, .rest").count(), 0);
+    await page.locator('#i-table2 + .dbox button[data-v="same"]').click();
+    await page.locator('#code .dbox button[data-v="ok"]').click();
     assert.equal(await page.locator("#i-table2 + .dbox .state").textContent(), "You accept: Agrees"); // the pull request says Exact
     assert.equal(await page.locator("#code .dbox .state").textContent(), "OK");
     assert.equal(await page.locator(".bar .done").textContent(), "5");
-    assert.equal(await page.locator(".restbar").isVisible(), false);
     assert.equal(await page.locator(".next").isVisible(), false);
     await page.reload();
     await page.waitForSelector(".dbox");
@@ -563,6 +599,7 @@ async function small(browser, base) {
     assert.deepEqual(await page.locator(".current .mine button:visible").allTextContents(), ["Agrees", "Differs"]);
     assert.equal(await page.locator(".current textarea").isVisible(), true);
     assert.ok(await page.evaluate(() => [...document.querySelectorAll(".current .mine button, .current textarea")].every((x) => x.getBoundingClientRect().bottom <= innerHeight)));
+    assert.equal(await page.locator(".current .why .kinds button:visible").count(), 5); // the kinds of reason come with it
     assert.equal(await title(), "Fig. 1");
     // Accept goes straight to the next card
     await page.locator('.current .decide button[data-v="same"]').click();
@@ -590,10 +627,13 @@ async function small(browser, base) {
     // the last card: what is left, and the review to copy
     assert.equal(await title(), "Done");
     assert.equal(await page.locator(".deckend .dsum").textContent(), "3 of 5 decided. 2 are not decided yet.");
+    assert.equal(await page.locator(".deckend .rest").count(), 0); // with no trusted AI prediction nothing is approved in bulk
     await page.locator(".deckend .dfirst").click();
     assert.equal(await title(), "Table 2");
-    await page.locator(".dnext").click(); await page.locator(".dnext").click();
-    await page.locator(".deckend .rest").click();
+    await page.locator('.current .decide button[data-v="same"]').click();
+    await page.waitForFunction(() => document.querySelector(".deckbar .dtitle").textContent === "Changes outside the paper folder");
+    await page.locator('.current .decide button[data-v="ok"]').click();
+    await page.waitForFunction(() => document.querySelector(".deckbar .dtitle").textContent === "Done");
     assert.equal(await page.locator(".deckend .dsum").textContent(), "All 5 decided.");
     assert.equal(await page.locator(".deckend .dfirst").isVisible(), false);
     // a token is saved by now and it may write: the page submits the review to the pull request, and opens it there.
@@ -674,7 +714,10 @@ async function small(browser, base) {
     assert.equal(await note(), "Your review on #7 is updated. Open it on GitHub.");
     await settled("Open review");
     // all decided, all as the pull request says: an approval. What a submitted review does cannot be changed, so it is a new review
-    await page.locator(".restbar .rest").click();
+    assert.equal(await page.locator(".restbar, .rest").count(), 0); // each one by the reviewer: nothing is approved in bulk
+    await page.locator('#fig-2 .dbox button[data-v="ok"]').click();
+    await page.locator('#i-table2 + .dbox button[data-v="same"]').click();
+    await page.locator('#code .dbox button[data-v="ok"]').click();
     assert.equal(await label(), "Approve on GitHub");
     assert.equal(await sendAndSee(page), "https://github.com/o/r/pull/7#pullrequestreview-5001");
     assert.deepEqual([mock.state.reviews.length, last().event, last().state], [2, "APPROVE", "APPROVED"]);
@@ -691,6 +734,8 @@ async function small(browser, base) {
     assert.equal(await page.locator(".refline .asked.you").textContent(), "review asked of you, alice and Stats team");
     mock.state.readOnly = true;
     await page.locator('#fig-2 .dbox button[data-v="no"]').click();
+    assert.equal(await label(), "Comment on GitHub"); // Not OK without what is not OK is not decided yet
+    await page.locator('#fig-2 .dbox textarea').fill("Draw it.");
     assert.equal(await label(), "Request changes on GitHub"); // one is to change
     assert.equal(await sendAndSee(page), "https://github.com/o/r/pull/7#issuecomment-new");
     mock.state.readOnly = false;
@@ -701,7 +746,7 @@ async function small(browser, base) {
     await settled("Request changes on GitHub");
     // GitHub does not answer: nothing is submitted and nothing is copied, and the page says so
     mock.state.broken = true;
-    await page.locator('#fig-2 .dbox textarea').fill("Draw it.");
+    await page.locator('#fig-2 .dbox textarea').fill("Draw it, please.");
     await page.locator(".bar .send").click();
     await page.waitForFunction(() => /The review is not added\.$/.test(document.querySelector(".bar .sendnote").textContent));
     mock.state.broken = false;
@@ -726,6 +771,22 @@ async function small(browser, base) {
     assert.equal(await page.locator(".refline .asked.you").count(), 0);
     mock.state.me = "reviewer";
     await page.evaluate(() => { localStorage["rv:me"] = JSON.stringify({ login: "reviewer" }); });
+    // a verdict of the reviewer's own goes to GitHub with its reason, and as a review block by the id of the result
+    await page.reload();
+    await page.waitForSelector("#fig-1 .dbox");
+    const t1 = page.locator("#i-table1 + .dbox");
+    await t1.locator(".differ").click();
+    await t1.locator('.mine button[data-v="partly"]').click();
+    assert.equal(await label(), "Comment on GitHub"); // no reason yet: not a request for changes
+    await t1.locator('.why button[data-kind="paper_error"]').click();
+    await t1.locator("textarea").fill("The paper's A ACC does not follow from its own counts.");
+    assert.equal(await label(), "Request changes on GitHub");
+    assert.equal(await sendAndSee(page), "https://github.com/o/r/pull/7#pullrequestreview-5004");
+    assert.deepEqual([mock.state.reviews.length, last().event], [5, "REQUEST_CHANGES"]);
+    assert.match(last().body, /- \*\*Table 1\*\*: Differs → Partly\. Paper error: The paper's A ACC does not follow from its own counts\./);
+    const sent = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(last().body)[1]);
+    assert.deepEqual(sent, { schema: "paper2repro/review-decisions/v1", repo: "o/r", pull: 7, sha,
+      reviews: [{ paper: "PMC1", item: "table1", verdict: "partly", computed: "differs", reason: { kind: "paper_error", text: "The paper's A ACC does not follow from its own counts." } }] });
     // a branch has no pull request to review: its review is copied
     await page.goto(base + "?r=o/r/tree/side");
     await page.waitForSelector(".dbox");
@@ -733,7 +794,7 @@ async function small(browser, base) {
     await page.locator(".bar .send").click();
     await page.waitForFunction(() => document.querySelector(".bar .send").textContent === "Copied");
     assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^### Review of side at /);
-    assert.equal(mock.state.reviews.length, 4);
+    assert.equal(mock.state.reviews.length, 5);
   });
 
   assert.deepEqual(page.errors, []);

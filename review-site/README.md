@@ -29,13 +29,32 @@ page shows what a reviewer has to judge:
   - **Accept** is one click: the pull request's verdict stands, and the next figure or table
     that is not decided comes to the top.
   - **Revise** opens your own verdict (the two the pull request did not give, of **Agrees**,
-    **Partly** and **Differs**) and a box for the reason. Nothing is decided until you pick the
-    verdict.
+    **Partly** and **Differs**) and the reason. A verdict of your own is not decided until it
+    says why: the kind of reason (**Method noise**, **Paper error**, **Follows another result**,
+    **Data release** or **Judgment**, the kinds `check_results.py` takes) and a sentence. For
+    **Follows another result**, pick the result it follows. A bare "Partly → Agrees" or "without
+    comment" is not a reason. Until then the figure says what is missing and counts as not decided.
   - Where there is nothing to judge (a figure that was not attempted) the question is
-    **OK** or **Not OK**, and Not OK opens the reason.
+    **OK** or **Not OK**, and Not OK needs a sentence that says what is not OK.
   - What you accepted can still get a comment: **Add a comment**.
 
   There is no separate list of decisions.
+- **What needs you, at the top.** A figure or table may be approved in bulk only when a trusted
+  prediction of the reviewer's verdict gives the checker's verdict for each of its results, the
+  prediction flags nothing, and the checker itself is not in doubt. The checker is in doubt when a
+  verdict is inconclusive, or when an item's claims hold but the cause of its gap is open. What
+  matches is listed closed at the end of its section, with one button: **Approve the N that match**.
+  Everything else is decided one by one, and each says why it needs you.
+
+  **No trusted prediction source is available now.** The AI review that made predictions was
+  removed, and the page does not read predictions from the pull request itself, because its author
+  controls that file. So the page says "No trusted AI prediction is available, so nothing is
+  approved in bulk", and every figure and table needs your decision. The reviewer has the final
+  say either way.
+- **Claims.** Below the tables, the claims the pull request took from the paper (`claims` in
+  `results.json`): each with where it is, its test, whether it holds, and links to the results it
+  rests on. One question, **OK** or **Not OK**, approves the list. It asks again when a claim
+  changes. Each figure and table also names the claims that rest on it.
 - **Details, closed.** One line below the question opens what the pull request measured (each
   curve's score against the pass mark and the best control, the numbers) and why the result
   is not a plain match (the cause and what was tested, the choices the paper does not give,
@@ -56,11 +75,12 @@ page shows what a reviewer has to judge:
    (`.../tree/my-branch`), a comparison (`.../compare/main...my-branch`), or `owner/repo#40`.
 3. Below each figure and table, press **Accept** to pass it, or **Revise** to give your own
    verdict and the reason. **Next not decided** in the bar at the bottom jumps to the next
-   one, and at the end one button accepts everything you left open as the pull request says.
-   Decisions stay in your browser.
+   one. Only what matches a trusted prediction can be approved in one click (see above). There
+   is no button that accepts everything left open. Decisions stay in your browser.
 4. The button at the bottom sends your review to the pull request, the verdicts you want
-   changed first (`Fig. 2: Partly → Agrees. <your comment>`), and opens it on GitHub in a new
-   tab.
+   changed first (`Fig. 2: Partly → Agrees. Method noise: <your reason>`), and opens it on
+   GitHub in a new tab. The verdicts to change also go as review blocks for `results.json`
+   (see [Review blocks](#review-blocks)).
    - **With a GitHub token that may write** (fine-grained: Pull requests, read and write) the
      page submits a review of the pull request, at the commit you read, so GitHub takes you off
      the list of those it waits for. The button is named for what the review does, before you
@@ -86,6 +106,36 @@ page shows what a reviewer has to judge:
    - **With no token, or one that may only read,** the button is **Add review**: the page
      copies the review and opens the pull request at its comment box, where you paste it.
    - A branch with no pull request has nothing to review: the button is **Copy review**.
+
+## Review blocks
+
+Each verdict of your own goes in the review as JSON, one entry for each result of the figure or
+table whose verdict it changes, named by its `id` in `results.json`. A result that already has that
+verdict gets none.
+
+````text
+**Review blocks for results.json** (by and url: this review)
+
+```json
+{
+ "schema": "paper2repro/review-decisions/v1",
+ "repo": "owner/repo",
+ "pull": 40,
+ "sha": "<the commit the review was read at>",
+ "reviews": [
+  {"paper": "PMC1", "item": "fig1.curve", "verdict": "agrees", "computed": "partly",
+   "reason": {"kind": "noise", "text": "Within the spread of our five seeds."}}
+ ]
+}
+```
+````
+
+`verdict` is `agrees`, `partly` or `differs`. `computed` is what the numbers gave (the item's
+`review.computed` if it already has a review, else its `verdict`). `reason.kind` is one of `noise`,
+`paper_error`, `follows`, `data_release` and `judgment`. For `follows`, `reason.item` names the
+result it follows. `by` and `url` of a review block are the GitHub review's own. `pull` is `null`
+for a branch. The fence is longer than any run of backticks in the JSON. Not OK and accepted
+verdicts give no review block.
 
 ## The first page: where each pull request stands
 
