@@ -137,6 +137,13 @@ result it follows. `by` and `url` of a review block are the GitHub review's own.
 for a branch. The fence is longer than any run of backticks in the JSON. Not OK and accepted
 verdicts give no review block.
 
+After recording the changes, download the submitted review with
+`gh api repos/OWNER/REPO/pulls/PR/reviews/REVIEW_ID > review.json`. From the
+Paper2Repro checkout, run `node scripts/check_review_writeback.mjs review.json /path/to/PMC1/results.json`
+with all relevant paper results as arguments. This read-only check verifies each changed verdict,
+computed verdict, reason and attribution against its paper and item ID. It does not edit files,
+recompute the science, or grant the review page permission to write to the branch.
+
 ## The first page: where each pull request stands
 
 The open pull requests are in three groups, by your decisions in this browser:

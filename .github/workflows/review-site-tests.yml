@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - "review-site/**"
+      - "scripts/check_review_writeback.mjs"
       - ".github/workflows/review-site-tests.yml"
   push:
     branches: [main]
     paths:
       - "review-site/**"
+      - "scripts/check_review_writeback.mjs"
       - ".github/workflows/review-site-tests.yml"
 
 permissions:

@@ -3,8 +3,36 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import * as core from "../core.js";
+import { checkWriteback } from "../../scripts/check_review_writeback.mjs";
 
 const { RESULTS } = createRequire(import.meta.url)("./fixture.cjs");
+
+test("an exported review reaches the named paper and item, not just another row with the same verdict", () => {
+  const sha = "a".repeat(40), by = "reviewer", url = "https://github.com/o/r/pull/7#pullrequestreview-501";
+  const reason = { kind: "judgment", text: "Check the missing control and the axis labels." };
+  const decision = { paper: "PMC1", item: "table1", computed: "differs", verdict: "partly", reason };
+  const body = core.reviewBlocksText([decision], { repo: "o/r", pull: 7, sha });
+  const review = { body, commit_id: sha, user: { login: by }, html_url: url };
+  const item = { id: "table1", verdict: "partly", review: { computed: "differs", verdict: "partly", reason, by, url } };
+  const results = { paper: { id: "PMC1" }, items: [item, { id: "table2" }] };
+  assert.equal(checkWriteback(review, [results]), 1);
+  for (const mutate of [
+    (r) => { r.paper.id = "PMC2"; },
+    (r) => { r.items[0].id = "table3"; },
+    (r) => { r.items[1].review = r.items[0].review; },
+    (r) => { r.items[0].review.reason.text = "A different reason"; },
+    (r) => { r.items[0].verdict = "agrees"; },
+    (r) => { r.items[0].review.computed = "agrees"; },
+    (r) => { r.items[0].review.by = "another"; },
+    (r) => { r.items.push(r.items[0]); },
+  ]) {
+    const changed = structuredClone(results);
+    mutate(changed);
+    assert.throws(() => checkWriteback(review, [changed]));
+  }
+  assert.throws(() => checkWriteback({ ...review, commit_id: "b".repeat(40) }, [results]));
+  assert.throws(() => checkWriteback({ ...review, body: `${body}\n${body}` }, [results]));
+});
 
 test("a pasted link is read as a pull request, a branch or a repository", () => {
   const pull = { owner: "o", repo: "r", kind: "pull", number: 40 };
