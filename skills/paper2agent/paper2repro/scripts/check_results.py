@@ -133,10 +133,14 @@ def field_status(f, tol, iid, errors):
         return "printed" if exp == obs else "miss"
     if math.isnan(a) or math.isnan(b):
         return "miss"
-    allowed = 1e-12
+    allowed = 0.0
     if tol.get("printed"):
         allowed += printed_tolerance(exp)
     allowed += tol.get("abs", 0) + tol.get("rel", 0) * abs(a)
+    # Permit rounding at a tolerance boundary, not a fixed absolute gap
+    # that can exceed the entire reported value. No tolerance means exact.
+    if allowed > 0:
+        allowed += 1e-15 * abs(a)
     if abs(a - b) <= allowed:
         return "printed"
     if band is not None and abs(a - b) <= allowed + band:  # the method's noise on top of the printed rounding
@@ -190,9 +194,12 @@ def verdict_of(item, errors):
 
     if method == "pixels":
         p = item.get("pixels") or {}
+        thr = p.get("threshold")
+        if type(thr) not in (int, float) or not 0 <= thr <= 1:
+            errors.append(f"{iid}: pixel threshold must be a number between 0 and 1")
+            return None, ""
         try:
             s = min(float(p["published_near_ours"]), float(p["ours_near_published"]))
-            thr = float(p["threshold"])
         except (KeyError, TypeError, ValueError):
             errors.append(f"{iid}: pixel items need published_near_ours, ours_near_published and threshold")
             return None, ""
