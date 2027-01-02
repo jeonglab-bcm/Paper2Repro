@@ -1,6 +1,6 @@
 name: Skill tests
 
-# Fast, free checks on every change to the skill or the regression harness.
+# Fast, free checks on every push and on PR changes to the skill or harness.
 on:
   pull_request:
     paths:
@@ -8,11 +8,6 @@ on:
       - "tests/skill-regression/**"
       - ".github/workflows/skill-tests.yml"
   push:
-    branches: [main]
-    paths:
-      - "skills/**"
-      - "tests/skill-regression/**"
-      - ".github/workflows/skill-tests.yml"
 
 permissions:
   contents: read
@@ -51,3 +46,11 @@ jobs:
 
       - name: Session log tests
         run: python3 tests/skill-regression/test_session_log.py
+
+      - name: Historical review fixture tests (offline)
+        run: python3 tests/skill-regression/test_historical_reviews.py
+
+      - name: Audit coverage baseline (known gaps reported)
+        run: |
+          python3 tests/skill-regression/test_audit_coverage.py
+          python3 tests/skill-regression/audit_coverage.py
