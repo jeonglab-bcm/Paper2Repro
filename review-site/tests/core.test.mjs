@@ -3,8 +3,36 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import * as core from "../core.js";
+import { checkWriteback } from "../../scripts/check_review_writeback.mjs";
 
 const { RESULTS } = createRequire(import.meta.url)("./fixture.cjs");
+
+test("an exported review reaches the named paper and item, not just another row with the same verdict", () => {
+  const sha = "a".repeat(40), by = "reviewer", url = "https://github.com/o/r/pull/7#pullrequestreview-501";
+  const reason = { kind: "judgment", text: "Check the missing control and the axis labels." };
+  const decision = { paper: "PMC1", item: "table1", computed: "differs", verdict: "partly", reason };
+  const body = core.reviewBlocksText([decision], { repo: "o/r", pull: 7, sha });
+  const review = { body, commit_id: sha, user: { login: by }, html_url: url };
+  const item = { id: "table1", verdict: "partly", review: { computed: "differs", verdict: "partly", reason, by, url } };
+  const results = { paper: { id: "PMC1" }, items: [item, { id: "table2" }] };
+  assert.equal(checkWriteback(review, [results]), 1);
+  for (const mutate of [
+    (r) => { r.paper.id = "PMC2"; },
+    (r) => { r.items[0].id = "table3"; },
+    (r) => { r.items[1].review = r.items[0].review; },
+    (r) => { r.items[0].review.reason.text = "A different reason"; },
+    (r) => { r.items[0].verdict = "agrees"; },
+    (r) => { r.items[0].review.computed = "agrees"; },
+    (r) => { r.items[0].review.by = "another"; },
+    (r) => { r.items.push(r.items[0]); },
+  ]) {
+    const changed = structuredClone(results);
+    mutate(changed);
+    assert.throws(() => checkWriteback(review, [changed]));
+  }
+  assert.throws(() => checkWriteback({ ...review, commit_id: "b".repeat(40) }, [results]));
+  assert.throws(() => checkWriteback({ ...review, body: `${body}\n${body}` }, [results]));
+});
 
 test("a pasted link is read as a pull request, a branch or a repository", () => {
   const pull = { owner: "o", repo: "r", kind: "pull", number: 40 };
@@ -403,9 +431,9 @@ test("a pull request stands by the reviewer's decisions: to review, changes requ
   const stand = (decisions, sha = sum.sha, kept = sum) => core.standing(kept, (k) => decisions[k] || {}, sha);
   assert.equal(core.standing(null, () => ({}), "x").state, "new");
   assert.equal(stand({}).state, "seen");
-  const some = { [by["Fig. 1"]]: { v: "agrees" }, [by["Table 1"]]: { v: "differs" } };
+  const some = { [by["Fig. 1"]]: { v: "agrees", kind: "noise", note: "Within the spread of our runs." }, [by["Table 1"]]: { v: "differs" } };
   assert.deepEqual([stand(some).state, stand(some).done, stand(some).all, stand(some).change], ["started", 2, 5, ["Fig. 1"]]);
-  const all = { ...some, [by["Fig. 2"]]: { v: "no" }, [by["Table 2"]]: { v: "agrees" }, [by["Changes outside the paper folder"]]: { v: "ok" } };
+  const all = { ...some, [by["Fig. 2"]]: { v: "no", note: "Draw it." }, [by["Table 2"]]: { v: "agrees" }, [by["Changes outside the paper folder"]]: { v: "ok" } };
   assert.deepEqual([stand(all).state, stand(all).change], ["changes", ["Fig. 1", "Fig. 2"]]);
   const agreed = { ...all, [by["Fig. 1"]]: { v: "partly" }, [by["Fig. 2"]]: { v: "ok" } };
   assert.equal(stand(agreed).state, "agreed");
@@ -429,11 +457,11 @@ test("the review page lists the decisions apart: not decided, to change, accepte
   const { html, summary } = core.reviewHtml(review(), ctx);
   assert.equal((html.match(/<section class="rmap"/g) || []).length, 2); // below the paper's head, and on the last card of a phone
   const by = Object.fromEntries(summary.units.map((u) => [u.title, u.key]));
-  const said = { [by["Fig. 1"]]: { v: "agrees", note: "It <agrees>." }, [by["Fig. 2"]]: { v: "no" }, [by["Table 1"]]: { v: "differs" } };
+  const said = { [by["Fig. 1"]]: { v: "agrees", kind: "judgment", note: "It <agrees>." }, [by["Fig. 2"]]: { v: "no", note: "Draw it." }, [by["Table 1"]]: { v: "differs" } };
   const map = core.mapHtml(summary.units, (k) => said[k] || {}, "Review copied.");
   const row = (cls) => [...(new RegExp(`<div class="mrow m-${cls}">.*?</span></div>`, "s").exec(map) || [""])[0].matchAll(/<button[^>]*>(.*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, ""));
   assert.deepEqual(row("open"), ["Table 2", "Changes outside the paper folder"]);
-  assert.deepEqual(row("change"), ["Fig. 1: Partly → Agrees with a comment", "Fig. 2: Not OK"]);
+  assert.deepEqual(row("change"), ["Fig. 1: Partly → Agrees with a comment", "Fig. 2: Not OK with a comment"]);
   assert.deepEqual(row("same"), ["Table 1"]);
   assert.ok(map.includes(`data-key="${by["Table 1"]}"`) && map.includes('title="It &lt;agrees&gt;."') && map.includes('<p class="mfoot">Review copied.</p>'));
   assert.ok(!core.mapHtml(summary.units, () => ({})).includes("m-same")); // a row with nothing in it is left out
@@ -490,14 +518,15 @@ test("a review says to GitHub what the decisions say: approve, request changes, 
   const event = (said) => core.reviewEvent(summary.units, (k) => said[k] || {});
   const all = { [by["Fig. 1"]]: { v: "partly" }, [by["Fig. 2"]]: { v: "ok" }, [by["Table 1"]]: { v: "pr" }, [by["Table 2"]]: { v: "agrees" }, [by["Changes outside the paper folder"]]: { v: "ok" } };
   assert.equal(event(all), "APPROVE"); // all decided, all as the pull request says: also where it says Partly and Differs
-  assert.equal(event({ ...all, [by["Fig. 1"]]: { v: "agrees" } }), "REQUEST_CHANGES"); // a verdict of the reviewer's own
-  assert.equal(event({ ...all, [by["Fig. 2"]]: { v: "no" } }), "REQUEST_CHANGES");
-  assert.equal(event({ [by["Fig. 2"]]: { v: "no" } }), "REQUEST_CHANGES"); // one to change is enough, the rest open
+  assert.equal(event({ ...all, [by["Fig. 1"]]: { v: "agrees", kind: "noise", note: "Within noise." } }), "REQUEST_CHANGES"); // a verdict of the reviewer's own, with its reason
+  assert.equal(event({ ...all, [by["Fig. 2"]]: { v: "no", note: "Draw it." } }), "REQUEST_CHANGES");
+  assert.equal(event({ [by["Fig. 2"]]: { v: "no", note: "Draw it." } }), "REQUEST_CHANGES"); // one to change is enough, the rest open
+  assert.equal(event({ ...all, [by["Fig. 1"]]: { v: "agrees" } }), "COMMENT"); // without its reason it is not decided yet
   assert.equal(event({ ...all, [by["Table 2"]]: {} }), "COMMENT"); // one is not decided: no approval yet
   assert.equal(event({}), "COMMENT");
   assert.equal(core.reviewEvent([], () => ({})), "COMMENT"); // nothing to decide is nothing to approve
   // a verdict kept by an older version of the page, which did not keep what the pull request said: not an approval
-  assert.equal(core.reviewEvent([{ key: "k" }], () => ({ v: "agrees" })), "COMMENT");
+  assert.equal(core.reviewEvent([{ key: "k" }], () => ({ v: "agrees", kind: "noise", note: "A reason." })), "COMMENT");
   assert.deepEqual(Object.keys(core.EVENT_LABEL), ["APPROVE", "REQUEST_CHANGES", "COMMENT"]);
 });
 
@@ -525,4 +554,182 @@ test("the first page lists what is open, each with its address", () => {
   assert.ok(html.includes('href="?r=o/r/pull/7"'));
   assert.ok(html.includes("Reproduce &lt;PMC1&gt;"));
   assert.ok(html.includes('class="paste"'));
+});
+
+// ---------------------------------------------- #131: review only the exceptions
+
+/** A trusted prediction map, as a trusted source would give it: item id → {verdict, flag}. The app has no such source today. */
+const trusted = (entries) => new Map(Object.entries(entries));
+const unitsBy = (r) => Object.fromEntries(core.reviewHtml(r, ctx).summary.units.map((u) => [u.title, u]));
+
+test("with no trusted AI prediction every figure and table is for a person, and nothing is approved in bulk", () => {
+  const { html, summary } = core.reviewHtml(review(), ctx);
+  // the page says why, without saying that predictions are on
+  assert.ok(html.includes('<section class="triage" aria-label="What needs you">'));
+  assert.ok(html.includes("No trusted AI prediction is available, so nothing is approved in bulk. Each figure and table needs your decision."));
+  assert.ok(!/predictions? (?:is|are) (?:on|enabled)/i.test(html));
+  // no button approves anything in bulk: not the old "accept the rest as the pull request says" either
+  assert.ok(!html.includes('class="btn rest"') && !html.includes("Accept these as the pull request says"));
+  assert.ok(!html.includes('class="matched"'));
+  assert.ok(summary.units.every((u) => u.match === false));
+  assert.equal((html.match(/<div class="dbox"/g) || []).length, 5); // all of them still ask
+  // the app passes no source: core.triageOf with null is for a person whatever the verdicts say
+  const fig1 = core.paperLayout("PMC1", structuredClone(RESULTS)).units[0];
+  assert.equal(core.triageOf(fig1, null).route, "person");
+});
+
+test("a figure or table is approved in bulk only where a trusted prediction says the checker's verdict, and nothing is in doubt", () => {
+  const r = review();
+  r.predictions = trusted({ "fig1.curve": { verdict: "partly", flag: false }, table1: { verdict: "", flag: false }, table2: { verdict: "agrees", flag: false } });
+  const by = unitsBy(r);
+  assert.deepEqual(Object.values(by).map((u) => [u.title, u.match]), [["Fig. 1", true], ["Fig. 2", false], ["Table 1", false], ["Table 2", true], ["Changes outside the paper folder", false]]);
+  const { html } = core.reviewHtml(r, ctx);
+  assert.ok(html.includes("2 of 5 match the AI prediction and the checker."));
+  assert.ok(html.includes('<button type="button" class="btn rest">Approve the 2 that match</button>'));
+  // the matched ones are closed at the end of their section; what needs a person is open
+  const figs = html.slice(html.indexOf('id="figures-0"'), html.indexOf('id="tables-0"'));
+  assert.ok(figs.indexOf('id="fig-2"') < figs.indexOf('<details class="matched">') && figs.indexOf('<details class="matched">') < figs.indexOf('id="fig-1"'));
+  // why a person is asked, at the question
+  const t1 = html.slice(html.indexOf('id="i-table1"'), html.indexOf('id="i-table2"'));
+  assert.ok(t1.includes('<p class="triage-why">The AI gave no verdict for it.</p>'));
+  const one = (preds, results = null) => {
+    const x = review();
+    if (results) results(x.papers[0].results);
+    x.predictions = trusted(preds);
+    return unitsBy(x)["Fig. 1"];
+  };
+  // a different verdict, a flag, no entry at all: a person
+  assert.deepEqual(one({ "fig1.curve": { verdict: "agrees", flag: false } }).why, ["The AI expects Agrees; the checker says Partly."]);
+  assert.deepEqual(one({ "fig1.curve": { verdict: "partly", flag: true, flagReason: "The overlay <looks> off." } }).why, ["The AI flagged it: The overlay <looks> off."]);
+  assert.deepEqual(one({}).why, ["The AI made no prediction for it."]);
+  // exact and agrees are the same verdict to a reviewer
+  assert.equal(unitsBy(r)["Table 2"].match, true);
+  // the checker's own doubt wins over a matching prediction: inconclusive, and claims that hold with the cause still open
+  assert.deepEqual(one({ "fig1.curve": { verdict: "partly", flag: false } }, (res) => { res.items[0].verdict = "inconclusive"; }).why, ["The AI expects Partly; the checker says Inconclusive.", "The checker cannot tell (inconclusive)."]);
+  const guarded = one({ "fig1.curve": { verdict: "partly", flag: false } }, (res) => { res.claims = [{ id: "c1", text: "A is better", where: "Results", test: "x", result: "holds", items: ["fig1.curve"] }]; });
+  assert.deepEqual([guarded.match, guarded.why], [false, ["Its claims hold, but the cause of the gap is open: a person decides."]]);
+  // a figure of several results matches only when each of them does, and each reason says which
+  const several = review();
+  several.papers[0].results.items.push({ ...several.papers[0].results.items[0], id: "fig1.b", label: "Fig. 1, the other curve" });
+  several.predictions = trusted({ "fig1.curve": { verdict: "partly", flag: false } });
+  assert.deepEqual(unitsBy(several)["Fig. 1"].why, ["The other curve: the AI made no prediction for it."]);
+  // a figure that was not attempted has nothing to match
+  assert.deepEqual(unitsBy(r)["Fig. 2"].why, ["Nothing was compared, so there is nothing to match."]);
+});
+
+test("a verdict of the reviewer's own needs a reason {kind, text}; until then it is not decided", () => {
+  const unit = { key: "k", ask: "verdict", given: "partly" };
+  const ok = { key: "o", ask: "ok", given: "" };
+  const state = (u, s) => core.decisionOf(u, s);
+  assert.equal(state(unit, { v: "partly" }), "same"); // accepting needs no reason
+  assert.equal(state(unit, { v: "pr" }), "same");
+  assert.equal(state(unit, { v: "agrees" }), "unfinished"); // a click alone: no reason
+  assert.equal(state(unit, { v: "agrees", note: "It agrees within the noise of our runs." }), "unfinished"); // no kind
+  assert.equal(state(unit, { v: "agrees", kind: "noise", note: "  " }), "unfinished");
+  for (const note of ["without comment", "Partly → Agrees", "partly -> agrees.", "per review comment 12"]) assert.equal(state(unit, { v: "agrees", kind: "judgment", note }), "unfinished", note);
+  assert.equal(state(unit, { v: "agrees", kind: "bogus", note: "A reason." }), "unfinished");
+  assert.equal(state(unit, { v: "agrees", kind: "follows", note: "Same gap as Table 1." }), "unfinished"); // which one it follows
+  assert.equal(state(unit, { v: "agrees", kind: "follows", item: "table1", note: "Same gap as Table 1." }), "change");
+  assert.equal(state(unit, { v: "agrees", kind: "noise", note: "Within the spread of our five seeds." }), "change");
+  assert.equal(state(ok, { v: "ok" }), "same");
+  assert.equal(state(ok, { v: "no" }), "unfinished"); // Not OK says what is not
+  assert.equal(state(ok, { v: "no", note: "Draw it." }), "change");
+  assert.equal(state(unit, {}), "");
+  assert.equal(state({ key: "x" }, { v: "agrees", kind: "noise", note: "A reason." }), "unknown"); // kept by an older version
+  assert.equal(state({ key: "x" }, { v: "agrees" }), "unknown"); // not known to be a change, so no reason is asked
+  assert.match(core.reasonProblem(unit, { v: "agrees" }), /Pick why/);
+  assert.match(core.reasonProblem(unit, { v: "agrees", kind: "noise" }), /Write the reason/);
+  assert.match(core.reasonProblem(unit, { v: "agrees", kind: "noise", note: "Partly → Agrees" }), /own words/);
+  assert.equal(core.reasonProblem(unit, { v: "agrees", kind: "noise", note: "Within the spread." }), "");
+  assert.deepEqual(core.REASON_KINDS, ["noise", "paper_error", "follows", "data_release", "judgment"]); // as check_results.py 0.7.0 takes them
+  // an unfinished change is neither a request for changes nor an approval, and is listed as not decided
+  const { summary } = core.reviewHtml(review(), ctx);
+  const by = Object.fromEntries(summary.units.map((u) => [u.title, u.key]));
+  const rest = { [by["Fig. 2"]]: { v: "ok" }, [by["Table 1"]]: { v: "pr" }, [by["Table 2"]]: { v: "agrees" }, [by["Changes outside the paper folder"]]: { v: "ok" } };
+  assert.equal(core.reviewEvent(summary.units, (k) => ({ ...rest, [by["Fig. 1"]]: { v: "agrees" } })[k] || {}), "COMMENT");
+  assert.equal(core.reviewEvent(summary.units, (k) => ({ ...rest, [by["Fig. 1"]]: { v: "agrees", kind: "noise", note: "Within noise." } })[k] || {}), "REQUEST_CHANGES");
+  const map = core.mapHtml(summary.units, (k) => ({ [by["Fig. 1"]]: { v: "agrees" } })[k] || {});
+  assert.ok(/<div class="mrow m-open">.*Fig\. 1: Partly → Agrees <i class="pen need">needs a reason<\/i>/s.test(map));
+  const st = core.standing({ sha: "s", keys: summary.keys, units: summary.units }, (k) => ({ ...rest, [by["Fig. 1"]]: { v: "agrees" } })[k] || {}, "s");
+  assert.deepEqual([st.state, st.done, st.change], ["started", 4, []]);
+});
+
+test("the reason box offers the kinds check_results.py takes, and the result it follows", () => {
+  const { html } = core.reviewHtml(review(), ctx);
+  const fig1 = html.slice(html.indexOf('id="fig-1"'), html.indexOf('id="fig-2"'));
+  assert.ok(fig1.includes('<div class="why" hidden><span class="ask">Why?</span><span class="kinds" role="group" aria-label="Kind of reason">' +
+    '<button type="button" data-kind="noise">Method noise</button><button type="button" data-kind="paper_error">Paper error</button>' +
+    '<button type="button" data-kind="follows">Follows another result</button><button type="button" data-kind="data_release">Data release</button>' +
+    '<button type="button" data-kind="judgment">Judgment</button></span>'));
+  // the results it can follow are the paper's other results, by their ids
+  assert.ok(fig1.includes('<select class="follows" aria-label="The result it follows" hidden><option value="">Pick the result</option><option value="table1">table1: Table 1, two methods</option>'));
+  assert.ok(!/<option value="fig1\.curve">/.test(fig1));
+  // Not OK asks for the reason too, without a kind
+  const fig2 = html.slice(html.indexOf('id="fig-2"'), html.indexOf('id="tables-0"'));
+  assert.ok(fig2.includes("<textarea") && !fig2.includes('class="why"'));
+});
+
+test("the review blocks name each result by its id in results.json, with the reason as {kind, text}", () => {
+  const r = review();
+  const res = r.papers[0].results;
+  res.items.push({ ...res.items[0], id: "fig1.b", label: "Fig. 1, the other curve", verdict: "agrees" }); // agrees already: no block when the reviewer says Agrees
+  res.items.push({ ...res.items[0], id: "fig1.c-2", label: "Fig. 1, a third", verdict: "differs", review: { verdict: "differs", computed: "partly", by: "x", url: "u", reason: { kind: "judgment", text: "old" } } });
+  const { summary } = core.reviewHtml(r, ctx);
+  const by = Object.fromEntries(summary.units.map((u) => [u.title, u.key]));
+  const said = {
+    [by["Fig. 1"]]: { v: "agrees", kind: "noise", note: "  Within the spread of\nour five seeds. " },
+    [by["Table 1"]]: { v: "agrees", kind: "follows", item: "fig1.curve", note: "Same setting as Fig. 1." },
+    [by["Table 2"]]: { v: "differs" }, // unfinished: no block
+    [by["Fig. 2"]]: { v: "no", note: "Draw it." }, // not a verdict: no block
+  };
+  const blocks = core.reviewBlocks(summary.units, (k) => said[k] || {});
+  assert.deepEqual(blocks, [
+    { paper: "PMC1", item: "fig1.curve", verdict: "agrees", computed: "partly", reason: { kind: "noise", text: "Within the spread of our five seeds." } },
+    // computed is what the numbers gave, as the earlier review recorded it
+    { paper: "PMC1", item: "fig1.c-2", verdict: "agrees", computed: "partly", reason: { kind: "noise", text: "Within the spread of our five seeds." } },
+    { paper: "PMC1", item: "table1", verdict: "agrees", computed: "differs", reason: { kind: "follows", text: "Same setting as Fig. 1.", item: "fig1.curve" } },
+  ]);
+  // Differs for the figure: each result that does not say Differs gets a block, the one that does gets none
+  const differs = core.reviewBlocks(summary.units, (k) => (k === by["Fig. 1"] ? { v: "differs", kind: "judgment", note: "The curves cross at 0.3." } : {}));
+  assert.deepEqual(differs.map((b) => [b.item, b.computed]), [["fig1.curve", "partly"], ["fig1.b", "agrees"]]);
+  // the blocks go with the review as JSON, in a fence the reason cannot close
+  const at = { repo: "o/r", pull: 7, sha: "a".repeat(40) };
+  const text = core.reviewBlocksText([{ paper: "PMC1", item: "t.1", verdict: "agrees", computed: "partly", reason: { kind: "noise", text: "a ``` b" } }], at);
+  assert.ok(text.startsWith("**Review blocks for results.json** (by and url: this review)\n\n````json\n") && text.endsWith("\n````"));
+  assert.deepEqual(JSON.parse(text.split("\n").slice(3, -1).join("\n")), {
+    schema: "paper2repro/review-decisions/v1", repo: "o/r", pull: 7, sha: "a".repeat(40),
+    reviews: [{ paper: "PMC1", item: "t.1", verdict: "agrees", computed: "partly", reason: { kind: "noise", text: "a ``` b" } }],
+  });
+  assert.equal(core.reviewBlocksText([], at), "");
+  assert.equal(core.DECISIONS_SCHEMA, "paper2repro/review-decisions/v1");
+  // the units the page keeps name their results by id
+  assert.deepEqual(summary.units[0].items.map((x) => x.id), ["fig1.curve", "fig1.b", "fig1.c-2"]);
+});
+
+test("the paper's claims are listed for approval, each with the results it rests on", () => {
+  const r = review();
+  r.papers[0].results.claims = [
+    { id: "c1", text: "Method A beats <B>.", where: "Abstract", test: "A > B on Table 1", result: "holds", items: ["table1", "text.n"] },
+    { id: "c2", text: "The curve rises.", where: "Results, p. 4", test: "slope > 0", result: "partly", items: ["fig1.curve"] },
+  ];
+  const { html, summary } = core.reviewHtml(r, ctx);
+  const sec = html.slice(html.indexOf('id="claims-0"'), html.indexOf('id="code"'));
+  assert.ok(html.indexOf('id="tables-0"') < html.indexOf('id="claims-0"'));
+  assert.ok(sec.includes("<h2>Claims</h2>") && sec.includes("Method A beats &lt;B&gt;.") && sec.includes("Abstract"));
+  assert.ok(sec.includes('<span class="chip r-holds">holds</span>') && sec.includes('<span class="chip r-partly">partly</span>'));
+  assert.ok(sec.includes('<a href="#i-table1">Table 1</a>') && sec.includes('<a href="#i-text.n">Number of chains</a>') && sec.includes('<a href="#i-fig1.curve">Fig. 1</a>'));
+  assert.ok(sec.includes('data-title="The paper&#39;s claims" data-ask="ok"'));
+  assert.deepEqual(summary.units.map((u) => u.title), ["Fig. 1", "Fig. 2", "Table 1", "Table 2", "The paper's claims", "Changes outside the paper folder"]);
+  assert.equal(summary.units[4].match, false); // claims are always approved by a person
+  // a figure says which claims rest on it
+  const fig1 = html.slice(html.indexOf('id="fig-1"'), html.indexOf('id="fig-2"'));
+  assert.ok(fig1.includes('<p class="claims-on">Claims on it: <span class="chip r-partly">c2 partly</span></p>'));
+  // a change to the claims asks again
+  const again = review();
+  again.papers[0].results.claims = structuredClone(r.papers[0].results.claims);
+  again.papers[0].results.claims[1].result = "holds";
+  assert.notEqual(unitsBy(again)["The paper's claims"].key, unitsBy(r)["The paper's claims"].key);
+  // no claims: the section says so and asks nothing
+  const none = core.reviewHtml(review(), ctx).html;
+  assert.ok(none.includes("results.json lists no claims.") && !none.includes("The paper&#39;s claims"));
 });
