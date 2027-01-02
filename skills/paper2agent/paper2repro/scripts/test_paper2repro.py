@@ -98,6 +98,11 @@ def main():
             rc, out = results_case(tmp, name.replace(" ", "_"), mutate)
             if rc == 0:
                 failures.append(f"check_results.py accepted: {name}")
+        # Reject the threshold itself, not merely a missing cause after a verdict change.
+        for threshold in (1.0046, "NaN", True, -0.1, None):
+            rc, out = results_case(tmp, "bad_threshold", lambda d: item(d, "fig2")["pixels"].update(threshold=threshold))
+            if rc == 0 or "threshold must be a number between 0 and 1" not in out:
+                failures.append(f"did not reject invalid pixel threshold {threshold!r}")
         # From 0.8.0 an open cause, or a not-attempted item that had something to lose, carries the checklist.
         done = {"wayback": "web.archive.org searched for the lab page: no capture", "references": "ref. 12's settings tried (H3)",
                 "leakage": "n/a: no training step", "convergence": "rerun at the paper's 500 iterations: same counts"}
@@ -146,6 +151,7 @@ def main():
             t = item(d, "text.plasma_totals")
             t["values"]["fields"] = [{"name": "f", "expected": expected, "observed": observed, **({"noise": noise} if noise is not None else {})}]
         noise_cases = {
+            "tiny numbers still differ": (("1.000e-16", 2e-16, None), "differs"),
             # PMC3392844 text.indication: 0.9111 against 0.9110, inside our seed range
             "seed range": (("0.9110", 0.9111, {"runs": [0.9109, 0.9111, 0.9112]}), "agrees"),
             # PMC522806 Fig. 4 colon: 3 of 62 samples, the paper gives no folds or seeds
